@@ -1,0 +1,31 @@
+# Compilados y artefactos Rust (conservar Cargo.lock)
+target/
+**/*.rs.bk
+
+# Variables de entorno (nunca subir secretos)
+.env
+.env.*
+!.env.example
+
+# Pruebas y cobertura
+coverage/
+*.profraw
+*.profdata
+
+# Logs y directorios locales
+logs/
+*.log
+.local/
+.setup-logs/
+
+# Certificados y llaves
+*.pem
+*.key
+
+# Sistema operativo y editores
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/
