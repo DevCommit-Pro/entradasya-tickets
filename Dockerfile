@@ -1,24 +1,16 @@
-FROM rust:1.100.0-slim-bookworm AS build
-
+FROM rust:1-alpine AS builder
+RUN apk add --no-cache musl-dev
 WORKDIR /src
-
 COPY Cargo.toml ./
 COPY src ./src
+RUN HOST_TARGET="$(rustc -vV | sed -n 's/host: //p')" \
+    && RUSTFLAGS="-C target-feature=+crt-static -C strip=symbols" \
+       cargo build --release --target "${HOST_TARGET}" \
+    && mkdir -p /out \
+    && cp "target/${HOST_TARGET}/release/tickets" /out/tickets
 
-RUN cargo build --release
-
-FROM debian:bookworm-slim AS runtime
-
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 app
-
-WORKDIR /app
-
-COPY --from=build /src/target/release/tickets /app/tickets
-
-USER app
-
+FROM gcr.io/distroless/static-debian12:nonroot AS prod
+COPY --from=builder --chown=nonroot:nonroot /out/tickets /tickets
+USER nonroot
 EXPOSE 4005
-
-ENTRYPOINT ["/app/tickets"]
+ENTRYPOINT ["/tickets"]
