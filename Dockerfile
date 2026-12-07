@@ -1,5 +1,6 @@
 FROM rust:1-alpine AS builder
 RUN apk add --no-cache musl-dev
+SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 WORKDIR /src
 COPY Cargo.toml ./
 COPY src ./src

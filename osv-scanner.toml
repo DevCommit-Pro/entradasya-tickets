@@ -1,0 +1,4 @@
+# RUSTSEC-2026-0543 es un aviso informativo ("chrono is unmaintained"): no tiene versión corregida.
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "Aviso de crate sin mantenimiento; sin parche disponible. Revisar migración a la crate time."
