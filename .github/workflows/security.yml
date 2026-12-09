@@ -24,8 +24,6 @@ jobs:
         with:
           fetch-depth: 0 # gitleaks necesita todo el historial
       - run: mkdir -p reports
-      - name: Generar Cargo.lock (el repo no lo versiona)
-        run: docker run --rm -v "$PWD:/repo" -w /repo rust:1-alpine cargo generate-lockfile
       - name: Gitleaks (secretos en historial Git)
         id: gitleaks
         continue-on-error: true
@@ -175,18 +173,225 @@ jobs:
           done
           exit $fail
 
-  # Stage 5 - Push al registry: desactivado (no hay registry definido).
-  # Para activarlo: descomentar y usar GHCR/ACR/ECR; solo corre si todos los gates pasan.
-  # push-image:
-  #   needs: scan-image
-  #   if: github.ref == 'refs/heads/develop'
-  #   runs-on: ubuntu-latest
-  #   permissions: { contents: read, packages: write }
-  #   steps:
-  #     - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-  #       with: { name: image-tar }
-  #     - run: |
-  #         docker load -i image.tar
-  #         echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-  #         docker tag "$IMAGE" ghcr.io/devcommit-pro/entradasya-tickets:${{ github.sha }}
-  #         docker push ghcr.io/devcommit-pro/entradasya-tickets:${{ github.sha }}
+  push-image:
+    name: Stage 5 - Publish scanned image to GHCR
+    needs: scan-image
+    if: success() && github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_name: ${{ steps.publish.outputs.image_name }}
+      image_ref: ${{ steps.publish.outputs.image_ref }}
+      digest: ${{ steps.publish.outputs.digest }}
+      immutable_ref: ${{ steps.publish.outputs.immutable_ref }}
+    steps:
+      - name: Download scanned image artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: image-tar
+      - name: Load exact image scanned by Gate 4
+        run: docker load --input image.tar
+      - name: Authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Tag, push, resolve registry digest, and write metadata
+        id: publish
+        run: |
+          set -euo pipefail
+          image_name="ghcr.io/${GITHUB_REPOSITORY,,}"
+          image_ref="${image_name}:${GITHUB_SHA}"
+          docker tag "$IMAGE" "$image_ref"
+          push_log="$(mktemp)"
+          trap 'rm -f "$push_log"' EXIT
+          docker push "$image_ref" 2>&1 | tee "$push_log"
+          digest="$(sed -nE 's/.*digest: (sha256:[a-f0-9]{64}).*/\1/p' "$push_log" | tail -n 1)"
+          if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo '::error::docker push did not return a valid registry manifest digest'
+            exit 1
+          fi
+          immutable_ref="${image_name}@${digest}"
+
+          jq -n \
+            --arg name "$image_name" \
+            --arg commit_sha "$GITHUB_SHA" \
+            --arg digest "$digest" \
+            --arg reference "$immutable_ref" \
+            --arg tagged_reference "$image_ref" \
+            '{name:$name,commit_sha:$commit_sha,digest:$digest,reference:$reference,tagged_reference:$tagged_reference}' \
+            > image-publication.json
+
+          printf 'image_name=%s\n' "$image_name" >> "$GITHUB_OUTPUT"
+          printf 'image_ref=%s\n' "$image_ref" >> "$GITHUB_OUTPUT"
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'immutable_ref=%s\n' "$immutable_ref" >> "$GITHUB_OUTPUT"
+          {
+            echo '## GHCR publication'
+            echo "- Tagged image: \`$image_ref\`"
+            echo "- Manifest digest: \`$digest\`"
+            echo "- Immutable reference: \`$immutable_ref\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload publication metadata
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-publication
+          path: image-publication.json
+          if-no-files-found: error
+
+  sign-image:
+    name: Stage 6 - Sign immutable GHCR image
+    needs: push-image
+    if: success() && github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      signed_ref: ${{ steps.sign.outputs.signed_ref }}
+    steps:
+      - name: Install Cosign v3.1.6
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Check Cosign version
+        run: cosign version
+      - name: Validate published immutable reference
+        env:
+          IMAGE_REF: ${{ needs.push-image.outputs.immutable_ref }}
+        run: |
+          set -euo pipefail
+          expected_image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [[ ! "$expected_image" =~ ^ghcr\.io/devcommit-pro/entradasya-[a-z0-9-]+$ ]]; then
+            echo '::error::Unexpected GHCR image name'
+            exit 1
+          fi
+          if [[ "$IMAGE_REF" != "$expected_image"@sha256:* ]]; then
+            echo '::error::Image reference does not match this repository'
+            exit 1
+          fi
+          digest="${IMAGE_REF##*@}"
+          if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo '::error::Published manifest digest is not a valid SHA256'
+            exit 1
+          fi
+      - name: Authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Sign image by immutable digest
+        id: sign
+        env:
+          IMAGE_REF: ${{ needs.push-image.outputs.immutable_ref }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${COSIGN_PRIVATE_KEY:-}" || -z "${COSIGN_PASSWORD:-}" ]]; then
+            echo '::error::Required Cosign signing secrets are unavailable'
+            exit 1
+          fi
+          cosign sign --yes --key env://COSIGN_PRIVATE_KEY "$IMAGE_REF"
+          printf 'signed_ref=%s\n' "$IMAGE_REF" >> "$GITHUB_OUTPUT"
+          {
+            echo '## Cosign image signature'
+            echo "- Signed immutable reference: \`$IMAGE_REF\`"
+            echo '- Cosign version: v3.1.6'
+            echo '- Signing used the configured transparency log and GHCR OCI signature storage.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify-image:
+    name: Gate 7 - Verify Cosign signature
+    needs: sign-image
+    if: success() && github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      verified_ref: ${{ steps.verify.outputs.verified_ref }}
+    steps:
+      - name: Checkout public verification key
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Cosign v3.1.6
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Check Cosign version
+        run: cosign version
+      - name: Authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Verify signature and create evidence
+        id: verify
+        env:
+          IMAGE_REF: ${{ needs.sign-image.outputs.signed_ref }}
+        run: |
+          set -euo pipefail
+          expected_image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [[ ! "$expected_image" =~ ^ghcr\.io/devcommit-pro/entradasya-[a-z0-9-]+$ ]]; then
+            echo '::error::Unexpected GHCR image name'
+            exit 1
+          fi
+          if [[ "$IMAGE_REF" != "$expected_image"@sha256:* ]]; then
+            echo '::error::Signed reference does not match this repository'
+            exit 1
+          fi
+          digest="${IMAGE_REF##*@}"
+          if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo '::error::Signed reference does not contain a valid SHA256 digest'
+            exit 1
+          fi
+          test -s security/cosign.pub
+          cosign verify --key security/cosign.pub --output json "$IMAGE_REF" > cosign-verify.json
+          jq -e 'type == "array" and length > 0' cosign-verify.json > /dev/null
+          cosign verify --key security/cosign.pub --output json "$IMAGE_REF" | tee cosign-verify.stdout.txt
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          output = Path('cosign-verify.stdout.txt').read_text(encoding='utf-8')
+          decoder = json.JSONDecoder()
+          for offset, character in enumerate(output):
+              if character != '[':
+                  continue
+              try:
+                  result, _ = decoder.raw_decode(output[offset:])
+              except json.JSONDecodeError:
+                  continue
+              if isinstance(result, list) and result and all(isinstance(item, dict) for item in result):
+                  Path('cosign-verify.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+                  break
+          else:
+              raise SystemExit('Cosign verify did not produce a non-empty JSON signature list')
+          PY
+          jq -e 'type == "array" and length > 0' cosign-verify.json > /dev/null
+          image_name="${IMAGE_REF%@*}"
+          verification_result="$(jq -c . cosign-verify.json)"
+          jq -n \
+            --arg image_name "$image_name" \
+            --arg immutable_ref "$IMAGE_REF" \
+            --arg digest "$digest" \
+            --arg commit_sha "$GITHUB_SHA" \
+            --arg cosign_version 'v3.1.6' \
+            --argjson verification "$verification_result" \
+            '{image_name:$image_name,immutable_ref:$immutable_ref,digest:$digest,commit_sha:$commit_sha,cosign_version:$cosign_version,verification:$verification}' \
+            > image-verification.json
+          printf 'verified_ref=%s\n' "$IMAGE_REF" >> "$GITHUB_OUTPUT"
+          {
+            echo '## Cosign verification passed'
+            echo "- Verified immutable reference: \`$IMAGE_REF\`"
+            echo "- Manifest digest: \`$digest\`"
+            echo '- Cosign version: v3.1.6'
+            echo '- Verification checked the configured public key and transparency evidence.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload verification evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cosign-verification
+          path: |
+            cosign-verify.json
+            image-verification.json
+          if-no-files-found: error
