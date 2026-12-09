@@ -1,0 +1,4 @@
+failure-threshold: warning
+ignored:
+  # Fijar versiones de paquetes apk rompe el build cuando Alpine rota su repositorio.
+  - DL3018
