@@ -1,0 +1,243 @@
+name: Security
+
+# Gates DevSecOps: código -> Dockerfile -> build -> imagen -> push y firma.
+# Cada gate sube sus reportes JSON como artefacto (aunque falle) y detiene el pipeline.
+on:
+  push:
+    branches:
+      - develop
+      - dev-miguel
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: entradasya-tickets:${{ github.sha }}
+
+jobs:
+  scan-code:
+    name: Gate 1 - Scan código (SAST, secretos, dependencias)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0 # gitleaks necesita todo el historial
+      - run: mkdir -p reports
+      - name: Generar Cargo.lock (el repo no lo versiona)
+        run: docker run --rm -v "$PWD:/repo" -w /repo rust:1-alpine cargo generate-lockfile
+      - name: Gitleaks (secretos en historial Git)
+        id: gitleaks
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo zricethezav/gitleaks:latest \
+            git . --report-format json --report-path reports/gitleaks.json --exit-code 1
+      - name: Semgrep (SAST)
+        id: semgrep
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src semgrep/semgrep:latest \
+            semgrep scan --config auto --json --output reports/semgrep.json --error .
+      - name: Trivy repo (vulnerabilidades en dependencias)
+        id: trivy_repo
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo aquasec/trivy:latest \
+            repo --severity HIGH,CRITICAL --exit-code 1 --format json --output reports/trivy-repo.json .
+      - name: "Extra 1: OSV-Scanner (dependencias vs OSV.dev)"
+        id: osv
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/google/osv-scanner:latest \
+            scan source -r --format json --output-file reports/osv.json .
+      - name: Subir reportes
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reports-code
+          path: reports/
+          if-no-files-found: warn
+      - name: Gate
+        env:
+          OUT_GITLEAKS: ${{ steps.gitleaks.outcome }}
+          OUT_SEMGREP: ${{ steps.semgrep.outcome }}
+          OUT_TRIVY_REPO: ${{ steps.trivy_repo.outcome }}
+          OUT_OSV: ${{ steps.osv.outcome }}
+        run: |
+          fail=0
+          for r in "$OUT_GITLEAKS:gitleaks" "$OUT_SEMGREP:semgrep" "$OUT_TRIVY_REPO:trivy-repo" "$OUT_OSV:osv-scanner"; do
+            [ "${r%%:*}" = "failure" ] && { echo "::error::Falló ${r##*:}"; fail=1; }
+          done
+          exit $fail
+
+  scan-dockerfile:
+    name: Gate 2 - Scan Dockerfile (hadolint, trivy config, checkov)
+    needs: scan-code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: mkdir -p reports
+      - name: Hadolint
+        id: hadolint
+        continue-on-error: true
+        run: |
+          if [ -f .hadolint.yaml ]; then
+            docker run --rm -i -v "$PWD/.hadolint.yaml:/.config/hadolint.yaml:ro" hadolint/hadolint:latest \
+              hadolint --format json - < Dockerfile > reports/hadolint.json
+          else
+            docker run --rm -i hadolint/hadolint:latest \
+              hadolint --format json - < Dockerfile > reports/hadolint.json
+          fi
+      - name: Trivy config (IaC / Dockerfile)
+        id: trivy_config
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo aquasec/trivy:latest \
+            config --severity HIGH,CRITICAL --exit-code 1 --format json --output reports/trivy-config.json .
+      # CKV_DOCKER_2 (HEALTHCHECK) se omite: la salud se verifica por /health desde compose/Kubernetes.
+      - name: "Extra 2: Checkov (políticas de seguridad en Dockerfile)"
+        id: checkov
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo bridgecrew/checkov:latest \
+            -d . --framework dockerfile --skip-check CKV_DOCKER_2 --output json --output-file-path reports/checkov
+      - name: Subir reportes
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reports-dockerfile
+          path: reports/
+          if-no-files-found: warn
+      - name: Gate
+        env:
+          OUT_HADOLINT: ${{ steps.hadolint.outcome }}
+          OUT_TRIVY_CONFIG: ${{ steps.trivy_config.outcome }}
+          OUT_CHECKOV: ${{ steps.checkov.outcome }}
+        run: |
+          fail=0
+          for r in "$OUT_HADOLINT:hadolint" "$OUT_TRIVY_CONFIG:trivy-config" "$OUT_CHECKOV:checkov"; do
+            [ "${r%%:*}" = "failure" ] && { echo "::error::Falló ${r##*:}"; fail=1; }
+          done
+          exit $fail
+
+  build-image:
+    name: Stage 3 - Build de la imagen
+    needs: scan-dockerfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build y exportar imagen
+        run: |
+          docker build -t "$IMAGE" .
+          docker save "$IMAGE" -o image.tar
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-tar
+          path: image.tar
+          retention-days: 1
+
+  scan-image:
+    name: Gate 4 - Scan imagen (trivy, grype, dockle) y SBOM (syft)
+    needs: build-image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: image-tar
+      - run: mkdir -p reports
+      - name: Trivy image
+        id: trivy_image
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w aquasec/trivy:latest \
+            image --input image.tar --severity HIGH,CRITICAL --exit-code 1 --format json --output reports/trivy-image.json
+      - name: "Extra 3: Syft (SBOM CycloneDX)"
+        id: syft
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w anchore/syft:latest \
+            docker-archive:image.tar -o cyclonedx-json=reports/sbom.cdx.json
+      # --only-fixed: solo bloquea vulnerabilidades que ya tienen parche disponible.
+      - name: Grype (sobre el SBOM de Syft)
+        id: grype
+        continue-on-error: true
+        if: steps.syft.outcome == 'success'
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w anchore/grype:latest \
+            sbom:reports/sbom.cdx.json --fail-on high --only-fixed -o json --file reports/grype.json
+      # -ak KEY_SHA512: falso positivo conocido de la imagen base nginx (checksum de su llave de firma, no un secreto).
+      - name: Dockle
+        id: dockle
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w goodwithtech/dockle:latest \
+            --input image.tar -ak KEY_SHA512 --exit-code 1 --exit-level fatal -f json -o reports/dockle.json
+      - name: Subir reportes
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reports-image
+          path: reports/
+          if-no-files-found: warn
+      - name: Gate
+        env:
+          OUT_TRIVY_IMAGE: ${{ steps.trivy_image.outcome }}
+          OUT_SYFT: ${{ steps.syft.outcome }}
+          OUT_GRYPE: ${{ steps.grype.outcome }}
+          OUT_DOCKLE: ${{ steps.dockle.outcome }}
+        run: |
+          fail=0
+          for r in "$OUT_TRIVY_IMAGE:trivy-image" "$OUT_SYFT:syft" "$OUT_GRYPE:grype" "$OUT_DOCKLE:dockle"; do
+            [ "${r%%:*}" = "failure" ] && { echo "::error::Falló ${r##*:}"; fail=1; }
+          done
+          exit $fail
+
+  push-image:
+    name: Stage 5 - Push a GHCR, firma y verificación (Cosign)
+    needs: scan-image
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push to GHCR
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/devcommit-pro/entradasya-tickets:${{ github.sha }}
+            ghcr.io/devcommit-pro/entradasya-tickets:dev-miguel
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      - name: Sign image with Cosign
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes --key env://COSIGN_PRIVATE_KEY "ghcr.io/devcommit-pro/entradasya-tickets@$IMAGE_DIGEST"
+
+      - name: Verify image signature with Cosign
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign verify --key cosign.pub "ghcr.io/devcommit-pro/entradasya-tickets@$IMAGE_DIGEST"
