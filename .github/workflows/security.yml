@@ -20,7 +20,7 @@ jobs:
     name: Gate 1 - Scan código (SAST, secretos, dependencias)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # gitleaks necesita todo el historial
       - run: mkdir -p reports
@@ -50,7 +50,7 @@ jobs:
             scan source -r --format json --output-file reports/osv.json .
       - name: Subir reportes
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reports-code
           path: reports/
@@ -68,7 +68,7 @@ jobs:
     needs: scan-code
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: mkdir -p reports
       - name: Hadolint
         id: hadolint
@@ -92,7 +92,7 @@ jobs:
             -d . --framework dockerfile --skip-check CKV_DOCKER_2 --output json --output-file-path reports/checkov
       - name: Subir reportes
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reports-dockerfile
           path: reports/
@@ -110,13 +110,13 @@ jobs:
     needs: scan-dockerfile
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build y exportar imagen
         run: |
           docker build -t "$IMAGE" .
           docker save "$IMAGE" -o image.tar
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-tar
           path: image.tar
@@ -127,7 +127,7 @@ jobs:
     needs: build-image
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: image-tar
       - run: mkdir -p reports
@@ -160,7 +160,7 @@ jobs:
             --input image.tar -ak KEY_SHA512 --exit-code 1 --exit-level fatal -f json -o reports/dockle.json
       - name: Subir reportes
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reports-image
           path: reports/
@@ -188,7 +188,7 @@ jobs:
       immutable_ref: ${{ steps.publish.outputs.immutable_ref }}
     steps:
       - name: Download scanned image artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: image-tar
       - name: Load exact image scanned by Gate 4
@@ -229,12 +229,12 @@ jobs:
           printf 'immutable_ref=%s\n' "$immutable_ref" >> "$GITHUB_OUTPUT"
           {
             echo '## GHCR publication'
-            echo "- Tagged image: \`$image_ref\`"
-            echo "- Manifest digest: \`$digest\`"
-            echo "- Immutable reference: \`$immutable_ref\`"
+            printf -- '- Tagged image: `%s`\n' "$image_ref"
+            printf -- '- Manifest digest: `%s`\n' "$digest"
+            printf -- '- Immutable reference: `%s`\n' "$immutable_ref"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload publication metadata
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-publication
           path: image-publication.json
@@ -313,7 +313,7 @@ jobs:
       verified_ref: ${{ steps.verify.outputs.verified_ref }}
     steps:
       - name: Checkout public verification key
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Cosign v3.1.6
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
@@ -383,12 +383,12 @@ jobs:
           {
             echo '## Cosign verification passed'
             echo "- Verified immutable reference: \`$IMAGE_REF\`"
-            echo "- Manifest digest: \`$digest\`"
+            printf -- '- Manifest digest: `%s`\n' "$digest"
             echo '- Cosign version: v3.1.6'
             echo '- Verification checked the configured public key and transparency evidence.'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload verification evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cosign-verification
           path: |

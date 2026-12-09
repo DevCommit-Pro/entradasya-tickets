@@ -13,6 +13,7 @@ COPY healthcheck.rs ./healthcheck.rs
 RUN rustc -C target-feature=+crt-static -C strip=symbols healthcheck.rs -o /out/healthcheck
 
 FROM gcr.io/distroless/static-debian12:nonroot AS prod
+LABEL org.opencontainers.image.source="https://github.com/DevCommit-Pro/entradasya-tickets"
 COPY --from=builder --chown=nonroot:nonroot /out/tickets /tickets
 COPY --from=builder --chown=nonroot:nonroot /out/healthcheck /healthcheck
 USER nonroot
